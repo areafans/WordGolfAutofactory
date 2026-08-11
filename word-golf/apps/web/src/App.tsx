@@ -5,15 +5,17 @@ import {
   type FormEvent,
 } from "react";
 import {
+  makeDailyCourse,
   makeDailyPuzzle,
   makePracticePuzzle,
   neighbors,
   normalizePracticeDifficulty,
-  relativeToPar,
   scoreLabel,
   utcDateString,
   validateMove,
   WORD_LENGTH,
+  type Course,
+  type HoleResult,
   type MoveRejection,
   type PracticeDifficulty,
   type Puzzle,
@@ -22,6 +24,8 @@ import {
 } from "@word-golf/engine";
 import { FLAG_KEYS, METRIC_EVENTS, useFlag, useTrack } from "@word-golf/ld";
 import { graph, practicePools, startPool, targetPool } from "./words.js";
+import { HoleSummaryPanel, RoundSummaryPanel, Scorecard } from "./Course.js";
+import { formatCourseShareText, formatDailyShareText } from "./share.js";
 
 const PRACTICE_DIFFICULTY_LEVELS = PRACTICE_DIFFICULTIES;
 
@@ -36,6 +40,12 @@ interface Feedback {
   kind: "info" | "error";
   text: string;
 }
+
+/**
+ * Which game the player is in. "daily" preserves the original behavior;
+ * "course" is a 9-hole round of seeded puzzles played back-to-back.
+ */
+type GameMode = "daily" | "practice" | "course";
 
 export function App() {
   const today = utcDateString();
@@ -92,8 +102,15 @@ export function App() {
   const [puzzle, setPuzzle] = useState<Puzzle>(() =>
     makeDailyPuzzle({ dateUtc: today, startPool, graph, steps: 6, targetPool })
   );
+  const [mode, setMode] = useState<GameMode>("daily");
   // isDaily is only meaningful when enableRandomPuzzle is on; defaults true.
-  const [isDaily, setIsDaily] = useState(true);
+  const isDaily = mode === "daily";
+
+  // Course mode: the generated round, the active hole (0-based), and the
+  // recorded per-hole results.
+  const [course, setCourse] = useState<Course | null>(null);
+  const [holeIndex, setHoleIndex] = useState(0);
+  const [holeResults, setHoleResults] = useState<HoleResult[]>([]);
 
   const [path, setPath] = useState<string[]>([puzzle.start]);
   const [input, setInput] = useState("");
@@ -102,6 +119,19 @@ export function App() {
   const current = path[path.length - 1];
   const moves = path.length - 1;
   const won = current === puzzle.target;
+
+  // Course derivations. The just-finished hole is included inline so the
+  // scorecard and summary panels are correct on the same render as the win
+  // (the recording effect runs a frame later).
+  const isLastHole = course !== null && holeIndex + 1 >= course.holes.length;
+  const currentHoleRecorded = holeResults.some((r) => r.hole === holeIndex + 1);
+  const effectiveResults =
+    mode === "course" && won && !currentHoleRecorded
+      ? [
+          ...holeResults,
+          { hole: holeIndex + 1, strokes: moves, par: puzzle.par ?? moves },
+        ]
+      : holeResults;
 
   // Timing + once-only guards for metric events.
   const startTimeRef = useRef(Date.now());
@@ -121,7 +151,15 @@ export function App() {
     if (puzzle.par !== null && moves <= puzzle.par) {
       track(METRIC_EVENTS.madePar, { data: { moves, par: puzzle.par } });
     }
-  }, [won, moves, puzzle.par, track]);
+    // Course mode: record the finished hole on the shared once-only guard so
+    // strokes are final the moment the hole is won.
+    if (mode === "course" && course && !currentHoleRecorded) {
+      setHoleResults((prev) => [
+        ...prev,
+        { hole: holeIndex + 1, strokes: moves, par: puzzle.par ?? moves },
+      ]);
+    }
+  }, [won, moves, puzzle.par, track, mode, course, holeIndex, currentHoleRecorded]);
 
   // Error: count an abandon if the player leaves mid-puzzle after moving.
   const wonRef = useRef(won);
@@ -196,9 +234,15 @@ export function App() {
   }
 
   // Swap in a fresh puzzle and reset all per-puzzle state (board + metric guards).
-  function startPuzzle(next: Puzzle, daily: boolean) {
+  function startPuzzle(next: Puzzle, nextMode: GameMode) {
     setPuzzle(next);
-    setIsDaily(daily);
+    setMode(nextMode);
+    if (nextMode !== "course") {
+      // Leaving (or never entering) a course invalidates any round in progress.
+      setCourse(null);
+      setHoleIndex(0);
+      setHoleResults([]);
+    }
     setPath([next.start]);
     setInput("");
     setFeedback(null);
@@ -234,7 +278,7 @@ export function App() {
       } catch {
         // telemetry must not affect gameplay
       }
-      startPuzzle(puzzle, false);
+      startPuzzle(puzzle, "practice");
     } catch {
       // Error: puzzle generation failed — show feedback instead of crashing.
       try {
@@ -277,8 +321,55 @@ export function App() {
   function backToDaily() {
     startPuzzle(
       makeDailyPuzzle({ dateUtc: today, startPool, graph, steps: 6, targetPool }),
-      true
+      "daily"
     );
+  }
+
+  // Build today's 9-hole course and tee off on hole 1. Generation is on-demand
+  // (never at page load) and deterministic per UTC date.
+  function startCourse() {
+    try {
+      const next = makeDailyCourse({
+        dateUtc: today,
+        startPool,
+        targetPool,
+        graph,
+        steps: 6,
+      });
+      setCourse(next);
+      setHoleIndex(0);
+      setHoleResults([]);
+      startPuzzle(next.holes[0], "course");
+    } catch {
+      setFeedback({
+        kind: "error",
+        text: "Couldn't build today's course — try again.",
+      });
+    }
+  }
+
+  function nextHole() {
+    if (!course) return;
+    const next = holeIndex + 1;
+    if (next >= course.holes.length) return;
+    setHoleIndex(next);
+    startPuzzle(course.holes[next], "course");
+  }
+
+  async function shareCourseResult() {
+    const text = formatCourseShareText(today, effectiveResults);
+    try {
+      await navigator.clipboard.writeText(text);
+      setFeedback({
+        kind: "info",
+        text: "Scorecard copied — paste anywhere to share.",
+      });
+    } catch {
+      setFeedback({
+        kind: "error",
+        text: "Could not copy — try selecting the scorecard manually.",
+      });
+    }
   }
 
   async function shareResult() {
@@ -327,14 +418,30 @@ export function App() {
         <Stat label="Moves" value={String(moves)} />
         <Stat label="Par" value={puzzle.par === null ? "\u2014" : String(puzzle.par)} />
         <Stat
-          label={enableRandomPuzzle && !isDaily ? "Practice" : "Daily"}
+          label={
+            mode === "course"
+              ? "Hole"
+              : enableRandomPuzzle && !isDaily
+                ? "Practice"
+                : "Daily"
+          }
           value={
-            enableRandomPuzzle && !isDaily && practiceDifficulty
-              ? practiceDifficulty.charAt(0).toUpperCase() + practiceDifficulty.slice(1)
-              : today
+            mode === "course" && course
+              ? `${holeIndex + 1}/${course.holes.length}`
+              : enableRandomPuzzle && !isDaily && practiceDifficulty
+                ? practiceDifficulty.charAt(0).toUpperCase() + practiceDifficulty.slice(1)
+                : today
           }
         />
       </section>
+
+      {mode === "course" && course && (
+        <Scorecard
+          course={course}
+          results={effectiveResults}
+          currentHole={won && isLastHole ? null : holeIndex + 1}
+        />
+      )}
 
       <ol className="track" aria-label="Move history">
         {path.map((word, i) => (
@@ -354,7 +461,21 @@ export function App() {
         ))}
       </ol>
 
-      {won ? (
+      {won && mode === "course" && course ? (
+        isLastHole ? (
+          <RoundSummaryPanel
+            results={effectiveResults}
+            onShare={shareCourseResult}
+            onPlayAgain={startCourse}
+            onBackToDaily={backToDaily}
+          />
+        ) : (
+          <HoleSummaryPanel
+            result={effectiveResults[effectiveResults.length - 1]}
+            onNext={nextHole}
+          />
+        )
+      ) : won ? (
         <section className="win">
           <h2>
             {puzzle.par !== null
@@ -407,6 +528,23 @@ export function App() {
           {feedback.text}
         </p>
       )}
+
+      <section className="puzzle-actions" aria-labelledby="course-heading">
+        <h2 id="course-heading" className="puzzle-actions-heading">
+          Play a full round?
+        </h2>
+        <div className="puzzle-actions-row">
+          {mode === "course" ? (
+            <button type="button" className="link" onClick={backToDaily}>
+              Exit course — back to today's daily
+            </button>
+          ) : (
+            <button type="button" onClick={startCourse}>
+              Play today's course ⛳
+            </button>
+          )}
+        </div>
+      </section>
 
       {enableRandomPuzzle && (
         <section className="puzzle-actions" aria-labelledby="try-another-heading">
@@ -482,24 +620,6 @@ export function App() {
       )}
     </main>
   );
-}
-
-/** Days since launch epoch → spoiler-free daily puzzle number for share text. */
-const SHARE_EPOCH = "2024-06-18";
-
-function dailyPuzzleNumber(dateUtc: string): number {
-  const epochMs = Date.parse(`${SHARE_EPOCH}T00:00:00Z`);
-  const dayMs = Date.parse(`${dateUtc}T00:00:00Z`);
-  return Math.floor((dayMs - epochMs) / 86_400_000) + 1;
-}
-
-/** Spoiler-free share line (plan.md §2.4): no words from the board revealed. */
-function formatDailyShareText(dateUtc: string, moves: number, par: number): string {
-  const n = dailyPuzzleNumber(dateUtc);
-  const delta = relativeToPar(moves, par);
-  const score =
-    delta === 0 ? "E" : delta > 0 ? `+${delta}` : String(delta);
-  return `Word Golf #${n} — solved in ${moves} (par ${par}) 🏌️ ${score}`;
 }
 
 /**

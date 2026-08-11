@@ -13,6 +13,7 @@
     "build": "npm run build --workspace apps/web",
     "test": "npm run test --workspace packages/engine && npm run test --workspace packages/ld",
     "verify:play": "node --import tsx scripts/verify-playthrough.ts",
+    "verify:course": "node --import tsx scripts/verify-course.ts",
     "typecheck": "tsc --build"
   },
   "engines": {

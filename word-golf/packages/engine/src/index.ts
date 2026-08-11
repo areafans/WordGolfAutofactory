@@ -19,7 +19,22 @@ export {
 export { buildWordGraph, neighbors, isValidWord } from "./graph.js";
 export { bfsPar } from "./par.js";
 export { validateMove, letterDiff } from "./move.js";
-export { relativeToPar, scoreLabel } from "./score.js";
+export {
+  relativeToPar,
+  scoreLabel,
+  formatRelative,
+  courseRunningTotal,
+  type HoleResult,
+} from "./score.js";
+export {
+  makeDailyCourse,
+  courseHoleSeed,
+  courseMinPar,
+  COURSE_HOLES,
+  type Course,
+  type CourseHole,
+  type CourseOptions,
+} from "./course.js";
 export {
   makeDailyPuzzle,
   makeRandomPuzzle,
